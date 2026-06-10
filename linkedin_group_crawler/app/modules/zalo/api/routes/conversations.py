@@ -122,13 +122,68 @@ async def sync_recent_conversations(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Không thể tải danh sách hội thoại Zalo: {exc}")
 
+    # Tải siêu dữ liệu các nhóm hiện tại từ DB để so sánh thời gian tin nhắn cuối
+    existing_meta = {}
+    try:
+        from app.modules.zalo.services.supabase_service import _rest
+        rows = await _rest(
+            "GET",
+            "zalo_groups",
+            params={
+                "select": "group_id,last_message_at,unread_count",
+                "user_id": f"eq.{user_id}",
+            }
+        ) or []
+        existing_meta = {
+            r["group_id"]: {
+                "last_message_at": r.get("last_message_at"),
+                "unread_count": int(r.get("unread_count") or 0)
+            }
+            for r in rows
+        }
+    except Exception as exc:
+        logger.warning(f"Could not load existing group metadata for sync check: {exc}")
+
+    groups_to_sync = []
+    skipped_results: List[SyncRecentGroupResult] = []
+
+    for group in groups:
+        meta = existing_meta.get(group.group_id)
+        if not meta:
+            groups_to_sync.append(group)
+            continue
+        if meta.get("unread_count", 0) > 0 or group.unread_count > 0:
+            groups_to_sync.append(group)
+            continue
+        db_ts_str = meta.get("last_message_at")
+        api_ts_str = group.last_message_at
+        if not db_ts_str or not api_ts_str:
+            groups_to_sync.append(group)
+            continue
+        try:
+            from app.modules.zalo.services.zca_persistent_listener import _timestamp_ms
+            db_ms = _timestamp_ms(db_ts_str)
+            api_ms = _timestamp_ms(api_ts_str)
+            # Nếu tin nhắn mới nhất trên Zalo trùng hoặc cũ hơn DB, ta bỏ qua không cào lại nhóm này
+            if api_ms > db_ms:
+                groups_to_sync.append(group)
+            else:
+                skipped_results.append(
+                    SyncRecentGroupResult(
+                        group_id=group.group_id,
+                        group_name=group.name,
+                        messages_saved=0,
+                        status="skipped",
+                    )
+                )
+        except Exception:
+            groups_to_sync.append(group)
+
     results: List[SyncRecentGroupResult] = []
     total_saved = 0
     groups_with_messages = 0
     errors = 0
 
-    # Lấy lịch sử từng group bằng getGroupChatHistory (đáng tin hơn listener.requestOldMessages
-    # vốn hay trả rỗng). Concurrency thấp (4) để tránh rate-limit của Zalo.
     per_group_count = max(20, min(body.messages_per_conversation, 200))
     semaphore = asyncio.Semaphore(4)
 
@@ -170,7 +225,8 @@ async def sync_recent_conversations(
                     error=str(exc),
                 )
 
-    results = await asyncio.gather(*[_sync_one_group(group) for group in groups])
+    sync_results = await asyncio.gather(*[_sync_one_group(group) for group in groups_to_sync])
+    results = skipped_results + list(sync_results)
 
     for item in results:
         total_saved += item.messages_saved
